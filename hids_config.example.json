@@ -1,0 +1,12 @@
+{
+  "server_host": "0.0.0.0",
+  "ipc_port": 5555,
+  "honey_port": 9999,
+  "honeypot_threshold": 5,
+  "honeypot_window_sec": 5,
+  "honeypot_cooldown_sec": 60,
+  "max_incident_queue": 500,
+  "max_log_size_mb": 100,
+  "max_events_per_10s": 200,
+  "sound_alerts": true
+}

@@ -1,0 +1,842 @@
+import os
+import sys
+import json
+import socket
+import threading
+import time
+import hashlib
+import ctypes
+from ctypes import wintypes
+from datetime import datetime
+from collections import defaultdict, deque
+import queue
+import tkinter as tk
+from tkinter import ttk, messagebox
+
+from cryptography.hazmat.primitives.ciphers.aead import AESGCM
+from cryptography.exceptions import InvalidTag
+
+SERVER_HOST = "0.0.0.0"
+IPC_PORT = 5555
+HONEY_PORT = 9999
+LOG_FILE = "secure_events.log.enc"
+DPAPI_KEY_FILE = "secret.key.dpapi"
+ADMIN_PASSWORD_HASH = "f50a28bab269b8009411ff52f1a63f5f5313097f744c9cec10367c5611ec2a56"
+
+connected_endpoints = {}
+endpoints_lock = threading.Lock()
+
+incident_queue = deque()
+queued_keys = set()
+queue_lock = threading.Lock()
+gui_event_queue = queue.Queue()
+
+blocked_registry = {}
+allowed_registry = {}
+
+stats = {
+    "neutralized": 0,
+    "scans_detected": 0
+}
+
+
+class DATA_BLOB(ctypes.Structure):
+    _fields_ = [('cbData', wintypes.DWORD), ('pbData', ctypes.POINTER(ctypes.c_char))]
+
+
+def dpapi_encrypt(data: bytes) -> bytes:
+    buf = ctypes.create_string_buffer(data, len(data))
+    blob_in = DATA_BLOB(len(data), ctypes.cast(buf, ctypes.POINTER(ctypes.c_char)))
+    blob_out = DATA_BLOB()
+    if ctypes.windll.crypt32.CryptProtectData(ctypes.byref(blob_in), "HIDS_MasterKey", None, None, None, 0,
+                                              ctypes.byref(blob_out)):
+        res = ctypes.string_at(blob_out.pbData, blob_out.cbData)
+        ctypes.windll.kernel32.LocalFree(blob_out.pbData)
+        return res
+    raise RuntimeError("DPAPI Protect failed")
+
+
+def dpapi_decrypt(data: bytes) -> bytes:
+    buf = ctypes.create_string_buffer(data, len(data))
+    blob_in = DATA_BLOB(len(data), ctypes.cast(buf, ctypes.POINTER(ctypes.c_char)))
+    blob_out = DATA_BLOB()
+    if ctypes.windll.crypt32.CryptUnprotectData(ctypes.byref(blob_in), None, None, None, None, 0,
+                                                ctypes.byref(blob_out)):
+        res = ctypes.string_at(blob_out.pbData, blob_out.cbData)
+        ctypes.windll.kernel32.LocalFree(blob_out.pbData)
+        return res
+    raise RuntimeError("DPAPI Unprotect failed")
+
+
+def get_or_create_dpapi_key() -> bytes:
+    if not os.path.exists(DPAPI_KEY_FILE):
+        raw_key = AESGCM.generate_key(bit_length=256)
+        enc_key = dpapi_encrypt(raw_key)
+        with open(DPAPI_KEY_FILE, "wb") as f:
+            f.write(enc_key)
+        return raw_key
+    else:
+        with open(DPAPI_KEY_FILE, "rb") as f:
+            return dpapi_decrypt(f.read())
+
+
+MASTER_KEY = get_or_create_dpapi_key()
+aesgcm = AESGCM(MASTER_KEY)
+log_lock = threading.Lock()
+last_record_hash = "GENESIS_ROOT_HASH_0000000000000000000000000000000000000000000"
+
+
+def init_last_hash():
+    global last_record_hash
+    if not os.path.exists(LOG_FILE):
+        return
+    try:
+        with open(LOG_FILE, "rb") as f:
+            while True:
+                n_b = f.read(1)
+                if not n_b:
+                    break
+                n_len = int.from_bytes(n_b, 'big')
+                f.read(n_len)
+                d_len = int.from_bytes(f.read(4), 'big')
+                enc_data = f.read(d_len)
+                if len(enc_data) == d_len:
+                    last_record_hash = hashlib.sha256(enc_data).hexdigest()
+    except Exception:
+        pass
+
+
+init_last_hash()
+
+
+def write_secure_log(payload: dict):
+    global last_record_hash
+    with log_lock:
+        payload["timestamp"] = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+        payload["prev_hash"] = last_record_hash
+        raw_json = json.dumps(payload, ensure_ascii=False).encode('utf-8')
+        nonce = os.urandom(12)
+        encrypted_data = aesgcm.encrypt(nonce, raw_json, None)
+        last_record_hash = hashlib.sha256(encrypted_data).hexdigest()
+        with open(LOG_FILE, "ab") as f:
+            f.write(len(nonce).to_bytes(1, 'big') + nonce + len(encrypted_data).to_bytes(4, 'big') + encrypted_data)
+
+
+def broadcast_command(cmd_dict: dict):
+    msg = (json.dumps(cmd_dict) + "\n").encode('utf-8')
+    with endpoints_lock:
+        for sock, name in list(connected_endpoints.items()):
+            try:
+                sock.sendall(msg)
+            except Exception:
+                sock.close()
+                del connected_endpoints[sock]
+    gui_event_queue.put({"type": "UPDATE_HOSTS"})
+
+
+def handle_endpoint(conn, addr):
+    client_name = f"ENDPOINT_{addr[0]}"
+    with endpoints_lock:
+        connected_endpoints[conn] = client_name
+    gui_event_queue.put({"type": "UPDATE_HOSTS"})
+
+    buffer = ""
+    try:
+        while True:
+            data = conn.recv(4096)
+            if not data:
+                break
+            buffer += data.decode('utf-8', errors='ignore')
+            while "\n" in buffer:
+                line, buffer = buffer.split("\n", 1)
+                line = line.strip()
+                if line:
+                    try:
+                        event = json.loads(line)
+                        if "hostname" in event:
+                            client_name = event["hostname"]
+                            with endpoints_lock:
+                                connected_endpoints[conn] = client_name
+                            gui_event_queue.put({"type": "UPDATE_HOSTS"})
+
+                        event["client_name"] = client_name
+                        write_secure_log(event)
+
+                        h = event.get("sha256")
+                        if h in allowed_registry:
+                            continue
+
+                        with queue_lock:
+                            key = (client_name, event.get("pid"), h)
+                            if key not in queued_keys:
+                                queued_keys.add(key)
+                                incident_queue.append(event)
+                                gui_event_queue.put({"type": "NEW_INCIDENT"})
+
+                        gui_event_queue.put({"type": "LOG_ENTRY", "data": event})
+                    except json.JSONDecodeError:
+                        pass
+    except ConnectionResetError:
+        pass
+    finally:
+        with endpoints_lock:
+            if conn in connected_endpoints:
+                del connected_endpoints[conn]
+        conn.close()
+        gui_event_queue.put({"type": "UPDATE_HOSTS"})
+
+
+def start_ipc_server():
+    server = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    server.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+    server.bind((SERVER_HOST, IPC_PORT))
+    server.listen(100)
+    while True:
+        conn, addr = server.accept()
+        threading.Thread(target=handle_endpoint, args=(conn, addr), daemon=True).start()
+
+
+connection_history = defaultdict(list)
+
+
+def network_honeypot_listener():
+    server = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    server.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+    try:
+        server.bind((SERVER_HOST, HONEY_PORT))
+        server.listen(10)
+    except Exception:
+        return
+
+    while True:
+        client, addr = server.accept()
+        ip = addr[0]
+        now = time.time()
+        connection_history[ip] = [t for t in connection_history[ip] if now - t < 5]
+        connection_history[ip].append(now)
+
+        if len(connection_history[ip]) >= 5:
+            alert = {
+                "event_type": "NETWORK_SCAN_DETECTED",
+                "attacker_ip": ip,
+                "target_port": HONEY_PORT,
+                "frequency": f"{len(connection_history[ip])} req/5s",
+                "risk": "CRITICAL"
+            }
+            stats["scans_detected"] += 1
+            write_secure_log(alert)
+            gui_event_queue.put({"type": "LOG_ENTRY", "data": alert})
+        client.close()
+
+
+def create_btn(parent, text, bg, fg, hover_bg, cmd, font=("Segoe UI", 9, "bold"), padx=12, pady=6):
+    btn = tk.Button(parent, text=text, font=font, bg=bg, fg=fg, activebackground=hover_bg,
+                    activeforeground=fg, relief="flat", cursor="hand2", padx=padx, pady=pady, command=cmd)
+    btn.bind("<Enter>", lambda e: btn.config(bg=hover_bg))
+    btn.bind("<Leave>", lambda e: btn.config(bg=bg))
+    return btn
+
+
+class LoginWindow(tk.Toplevel):
+    def __init__(self, parent):
+        super().__init__(parent)
+        self.parent = parent
+        self.title("SOC Authentication Portal")
+        self.geometry("450x320")
+        self.configure(bg="#0a0e17")
+        self.resizable(False, False)
+        self.protocol("WM_DELETE_WINDOW", self.on_close)
+
+        self.attempts = 3
+
+        card = tk.Frame(self, bg="#111827", highlightthickness=1, highlightbackground="#1f2937", padx=25, pady=25)
+        card.place(relx=0.5, rely=0.5, anchor="center", width=390, height=270)
+
+        tk.Label(card, text="🛡 EDR SECURITY ACCESS", font=("Segoe UI", 14, "bold"), fg="#06b6d4", bg="#111827").pack(
+            pady=(0, 4))
+        tk.Label(card, text="Авторизация администратора безопасности", font=("Segoe UI", 8), fg="#64748b",
+                 bg="#111827").pack(pady=(0, 15))
+
+        self.lbl_info = tk.Label(card, text=f"Мастер-пароль доступа (Осталось: {self.attempts}):", font=("Segoe UI", 9),
+                                 fg="#94a3b8", bg="#111827")
+        self.lbl_info.pack(anchor="w")
+
+        self.entry_pwd = tk.Entry(card, show="●", font=("Consolas", 12), bg="#0b0f19", fg="#f8fafc",
+                                  insertbackground="#06b6d4", relief="flat", highlightthickness=1,
+                                  highlightbackground="#334155")
+        self.entry_pwd.pack(fill="x", pady=(6, 15), ipady=4)
+        self.entry_pwd.focus()
+        self.entry_pwd.bind("<Return>", lambda e: self.check_password())
+
+        btn = create_btn(card, "ВОЙТИ В СИСТЕМУ", "#0284c7", "#ffffff", "#0369a1", self.check_password,
+                         font=("Segoe UI", 10, "bold"), pady=8)
+        btn.pack(fill="x")
+
+    def check_password(self):
+        entered = self.entry_pwd.get().strip()
+        h = hashlib.sha256(entered.encode('utf-8')).hexdigest()
+        if h == ADMIN_PASSWORD_HASH:
+            self.parent.deiconify()
+            self.destroy()
+        else:
+            self.attempts -= 1
+            if self.attempts <= 0:
+                messagebox.showerror("Доступ закрыт", "Превышено число попыток.")
+                sys.exit(0)
+            self.lbl_info.config(text=f"Неверный пароль! Осталось: {self.attempts}", fg="#f43f5e")
+            self.entry_pwd.delete(0, tk.END)
+
+    def on_close(self):
+        sys.exit(0)
+
+
+class SOCDashboard(tk.Tk):
+    def __init__(self):
+        super().__init__()
+        self.withdraw()
+        self.title("Центральная консоль мониторинга и реагирования — Enterprise EDR / HIDS 2.0")
+        self.geometry("1200x800")
+        self.minsize(1080, 700)
+        self.configure(bg="#0a0e17")
+
+        self.current_incident = None
+
+        self.setup_ui()
+        self.login_dialog = LoginWindow(self)
+
+        threading.Thread(target=network_honeypot_listener, daemon=True).start()
+        threading.Thread(target=start_ipc_server, daemon=True).start()
+
+        self.after(100, self.poll_gui_events)
+
+    def setup_ui(self):
+        header = tk.Frame(self, bg="#111827", height=50, highlightthickness=1, highlightbackground="#1f2937")
+        header.pack(fill="x", side="top")
+
+        left_hdr = tk.Frame(header, bg="#111827")
+        left_hdr.pack(side="left", padx=16, pady=8)
+        tk.Label(left_hdr, text="🛡 EDR SECURITY CENTER", font=("Segoe UI", 13, "bold"), fg="#06b6d4",
+                 bg="#111827").pack(side="left")
+        tk.Label(left_hdr, text=" | ПАНЕЛЬ УПРАВЛЕНИЯ", font=("Segoe UI", 9, "bold"), fg="#64748b", bg="#111827").pack(
+            side="left", padx=6)
+
+        right_hdr = tk.Frame(header, bg="#111827")
+        right_hdr.pack(side="right", padx=16)
+        tk.Label(right_hdr, text="● СЕРВЕР АКТИВЕН", font=("Segoe UI", 9, "bold"), fg="#10b981", bg="#111827").pack(
+            side="left", padx=10)
+
+        kpi_bar = tk.Frame(self, bg="#0a0e17")
+        kpi_bar.pack(fill="x", padx=16, pady=(10, 8))
+
+        self.card_hosts = self.create_kpi_card(kpi_bar, "ХОСТОВ ОНЛАЙН", "0", "#10b981")
+        self.card_queue = self.create_kpi_card(kpi_bar, "НА ПРОВЕРКЕ", "0", "#f59e0b")
+        self.card_blocked = self.create_kpi_card(kpi_bar, "ЗАБЛОКИРОВАНО", "0", "#ef4444")
+        self.card_allowed = self.create_kpi_card(kpi_bar, "РАЗРЕШЕНО", "0", "#38bdf8")
+
+        tabs_container = tk.Frame(self, bg="#0a0e17")
+        tabs_container.pack(fill="both", expand=True, padx=16, pady=(0, 10))
+
+        self.style_notebook()
+        self.notebook = ttk.Notebook(tabs_container)
+        self.notebook.pack(fill="both", expand=True)
+
+        self.tab_triage = tk.Frame(self.notebook, bg="#0a0e17")
+        self.tab_blocked = tk.Frame(self.notebook, bg="#0a0e17")
+        self.tab_allowed = tk.Frame(self.notebook, bg="#0a0e17")
+        self.tab_log = tk.Frame(self.notebook, bg="#0a0e17")
+        self.tab_hosts = tk.Frame(self.notebook, bg="#0a0e17")
+
+        self.notebook.add(self.tab_triage, text=" 🔍  На проверке (Triage Queue) ")
+        self.notebook.add(self.tab_blocked, text=" 🚫  Заблокированные программы ")
+        self.notebook.add(self.tab_allowed, text=" ✅  Разрешенные программы ")
+        self.notebook.add(self.tab_log, text=" 📜  Журнал аудита ")
+        self.notebook.add(self.tab_hosts, text=" 💻  Защищаемые хосты ")
+
+        self.setup_triage_tab()
+        self.setup_blocked_tab()
+        self.setup_allowed_tab()
+        self.setup_log_tab()
+        self.setup_hosts_tab()
+
+    def style_notebook(self):
+        style = ttk.Style()
+        style.theme_use("clam")
+        style.configure("TNotebook", background="#0a0e17", borderwidth=0)
+        style.configure("TNotebook.Tab", background="#111827", foreground="#94a3b8", font=("Segoe UI", 9, "bold"),
+                        padding=[14, 8])
+        style.map("TNotebook.Tab", background=[("selected", "#0284c7")], foreground=[("selected", "#ffffff")])
+
+        style.configure("Treeview", background="#0b0f19", foreground="#f8fafc", fieldbackground="#0b0f19",
+                        font=("Segoe UI", 9), rowheight=28, borderwidth=0)
+        style.map("Treeview", background=[("selected", "#0369a1")])
+        style.configure("Treeview.Heading", background="#1e293b", foreground="#38bdf8", font=("Segoe UI", 9, "bold"),
+                        relief="flat", padding=[8, 6])
+
+    def create_kpi_card(self, parent, title, value, val_color):
+        card = tk.Frame(parent, bg="#111827", highlightthickness=1, highlightbackground="#1f2937", padx=16, pady=8)
+        card.pack(side="left", fill="both", expand=True, padx=4)
+        tk.Label(card, text=title, font=("Segoe UI", 8, "bold"), fg="#64748b", bg="#111827").pack(anchor="w")
+        val_lbl = tk.Label(card, text=value, font=("Segoe UI", 15, "bold"), fg=val_color, bg="#111827")
+        val_lbl.pack(anchor="w", pady=(2, 0))
+        return val_lbl
+
+    def setup_triage_tab(self):
+        self.hero_card = tk.Frame(self.tab_triage, bg="#111827", highlightthickness=2, highlightbackground="#38bdf8",
+                                  padx=20, pady=16)
+        self.hero_card.pack(fill="x", pady=10)
+
+        card_top = tk.Frame(self.hero_card, bg="#111827")
+        card_top.pack(fill="x", pady=(0, 10))
+
+        tk.Label(card_top, text="ФАЙЛ, НАХОДЯЩИЙСЯ НА ПРОВЕРКЕ ПРЯМО СЕЙЧАС", font=("Segoe UI", 10, "bold"),
+                 fg="#94a3b8", bg="#111827").pack(side="left")
+        self.badge_status = tk.Label(card_top, text="ОЖИДАНИЕ УГРОЗ", font=("Segoe UI", 9, "bold"), fg="#10b981",
+                                     bg="#064e3b", padx=10, pady=2)
+        self.badge_status.pack(side="right")
+
+        info_box = tk.Frame(self.hero_card, bg="#111827")
+        info_box.pack(fill="x")
+
+        self.val_proc = self.create_info_row(info_box, "Процесс (PID):", 0)
+        self.val_host = self.create_info_row(info_box, "Компьютер (Хост):", 1)
+        self.val_path = self.create_info_row(info_box, "Путь на диске:", 2)
+
+        tk.Label(info_box, text="Хэш SHA-256:", font=("Segoe UI", 9, "bold"), fg="#64748b", bg="#111827", width=18,
+                 anchor="w").grid(row=3, column=0, sticky="w", pady=3)
+        h_frame = tk.Frame(info_box, bg="#111827")
+        h_frame.grid(row=3, column=1, sticky="w", pady=3)
+
+        self.val_hash = tk.Label(h_frame, text="-", font=("Consolas", 10, "bold"), fg="#38bdf8", bg="#111827")
+        self.val_hash.pack(side="left")
+
+        self.btn_copy = create_btn(h_frame, "📋 Копировать", "#1f2937", "#94a3b8", "#334155", self.copy_hash,
+                                   font=("Segoe UI", 8, "bold"), padx=8, pady=1)
+        self.btn_copy.pack(side="left", padx=10)
+
+        self.lbl_triage_queue_counter = tk.Label(self.hero_card, text="Очередь инцидентов пуста. Все файлы проверены.",
+                                                 font=("Segoe UI", 9, "bold"), fg="#10b981", bg="#111827")
+        self.lbl_triage_queue_counter.pack(anchor="w", pady=(12, 10))
+
+        action_bar = tk.Frame(self.hero_card, bg="#111827")
+        action_bar.pack(fill="x")
+
+        self.btn_kill_block = create_btn(action_bar, "✖ ПОЛНАЯ БЛОКИРОВКА (Закрыть и заблокировать)", "#b91c1c",
+                                         "#ffffff", "#dc2626", self.triage_kill_block)
+        self.btn_kill_block.pack(side="left", padx=(0, 6))
+
+        self.btn_alert_only = create_btn(action_bar, "👁 ТОЛЬКО УВЕДОМЛЕНИЕ (Оставить работать под надзором)", "#b45309",
+                                         "#ffffff", "#d97706", self.triage_alert_only)
+        self.btn_alert_only.pack(side="left", padx=6)
+
+        self.btn_allow = create_btn(action_bar, "✔ РАЗРЕШИТЬ (Внести в белый список)", "#15803d", "#ffffff", "#16a34a",
+                                    self.triage_allow)
+        self.btn_allow.pack(side="left", padx=6)
+
+        self.btn_skip = create_btn(action_bar, "↷ Пропустить", "#334155", "#cbd5e1", "#475569", self.triage_skip)
+        self.btn_skip.pack(side="left", padx=6)
+
+        self.toggle_triage_buttons(False)
+
+        queue_preview_frame = tk.Frame(self.tab_triage, bg="#111827", highlightthickness=1,
+                                       highlightbackground="#1f2937", padx=14, pady=10)
+        queue_preview_frame.pack(fill="both", expand=True)
+
+        tk.Label(queue_preview_frame, text="ОЖИДАЮТ ПРОВЕРКИ В ОЧЕРЕДИ", font=("Segoe UI", 9, "bold"), fg="#64748b",
+                 bg="#111827").pack(anchor="w", pady=(0, 6))
+
+        q_cols = ("host", "proc", "pid", "risk", "path")
+        self.tree_queue = ttk.Treeview(queue_preview_frame, columns=q_cols, show="headings", height=6)
+        self.tree_queue.heading("host", text="ХОСТ")
+        self.tree_queue.heading("proc", text="ПРОГРАММА")
+        self.tree_queue.heading("pid", text="PID")
+        self.tree_queue.heading("risk", text="УРОВЕНЬ РИСКА")
+        self.tree_queue.heading("path", text="ПУТЬ ФАЙЛА")
+
+        self.tree_queue.column("host", width=140, anchor="center")
+        self.tree_queue.column("proc", width=160)
+        self.tree_queue.column("pid", width=80, anchor="center")
+        self.tree_queue.column("risk", width=120, anchor="center")
+        self.tree_queue.column("path", width=550)
+        self.tree_queue.pack(fill="both", expand=True)
+
+    def setup_blocked_tab(self):
+        container = tk.Frame(self.tab_blocked, bg="#111827", highlightthickness=1, highlightbackground="#1f2937",
+                             padx=14, pady=12)
+        container.pack(fill="both", expand=True, pady=10)
+
+        header_box = tk.Frame(container, bg="#111827")
+        header_box.pack(fill="x", pady=(0, 10))
+
+        tk.Label(header_box, text="РЕЕСТР ЗАБЛОКИРОВАННЫХ ПРОГРАММ", font=("Segoe UI", 11, "bold"), fg="#ef4444",
+                 bg="#111827").pack(side="left")
+        tk.Label(header_box, text="Выберите программу в таблице для смены режима или разблокировки",
+                 font=("Segoe UI", 9), fg="#64748b", bg="#111827").pack(side="right")
+
+        b_cols = ("name", "mode", "sha256", "path", "host", "time")
+        self.tree_blocked = ttk.Treeview(container, columns=b_cols, show="headings", selectmode="browse")
+        self.tree_blocked.heading("name", text="ПРОГРАММА")
+        self.tree_blocked.heading("mode", text="ТЕКУЩИЙ РЕЖИМ")
+        self.tree_blocked.heading("sha256", text="ХЭШ SHA-256")
+        self.tree_blocked.heading("path", text="ПУТЬ")
+        self.tree_blocked.heading("host", text="ИСТОЧНИК")
+        self.tree_blocked.heading("time", text="ВРЕМЯ БЛОКИРОВКИ")
+
+        self.tree_blocked.column("name", width=150)
+        self.tree_blocked.column("mode", width=180, anchor="center")
+        self.tree_blocked.column("sha256", width=220)
+        self.tree_blocked.column("path", width=300)
+        self.tree_blocked.column("host", width=120, anchor="center")
+        self.tree_blocked.column("time", width=130, anchor="center")
+
+        self.tree_blocked.pack(fill="both", expand=True)
+
+        btn_ctrl = tk.Frame(container, bg="#111827")
+        btn_ctrl.pack(fill="x", pady=(10, 0))
+
+        create_btn(btn_ctrl, "🔄 Сменить режим (Полная блокировка ⇄ Только уведомление)", "#0284c7", "#ffffff",
+                   "#0369a1", self.toggle_blocked_mode).pack(side="left", padx=4)
+        create_btn(btn_ctrl, "✔ Разрешить выбранную (Перенести в 'Разрешенные')", "#15803d", "#ffffff", "#16a34a",
+                   self.move_blocked_to_allowed).pack(side="left", padx=4)
+        create_btn(btn_ctrl, "🗑 Удалить из черного списка", "#475569", "#ffffff", "#334155",
+                   self.delete_blocked_entry).pack(side="left", padx=4)
+
+    def setup_allowed_tab(self):
+        container = tk.Frame(self.tab_allowed, bg="#111827", highlightthickness=1, highlightbackground="#1f2937",
+                             padx=14, pady=12)
+        container.pack(fill="both", expand=True, pady=10)
+
+        header_box = tk.Frame(container, bg="#111827")
+        header_box.pack(fill="x", pady=(0, 10))
+
+        tk.Label(header_box, text="РЕЕСТР РАЗРЕШЕННЫХ ПРОГРАММ (БЕЛЫЙ СПИСОК)", font=("Segoe UI", 11, "bold"),
+                 fg="#10b981", bg="#111827").pack(side="left")
+        tk.Label(header_box, text="Доверенные бинарные файлы, запуск которых не вызывает тревогу", font=("Segoe UI", 9),
+                 fg="#64748b", bg="#111827").pack(side="right")
+
+        a_cols = ("name", "sha256", "path", "host", "time")
+        self.tree_allowed = ttk.Treeview(container, columns=a_cols, show="headings", selectmode="browse")
+        self.tree_allowed.heading("name", text="ПРОГРАММА")
+        self.tree_allowed.heading("sha256", text="ХЭШ SHA-256")
+        self.tree_allowed.heading("path", text="ПУТЬ")
+        self.tree_allowed.heading("host", text="ИСТОЧНИК")
+        self.tree_allowed.heading("time", text="ВРЕМЯ ДОБАВЛЕНИЯ")
+
+        self.tree_allowed.column("name", width=180)
+        self.tree_allowed.column("sha256", width=250)
+        self.tree_allowed.column("path", width=350)
+        self.tree_allowed.column("host", width=130, anchor="center")
+        self.tree_allowed.column("time", width=140, anchor="center")
+
+        self.tree_allowed.pack(fill="both", expand=True)
+
+        btn_ctrl = tk.Frame(container, bg="#111827")
+        btn_ctrl.pack(fill="x", pady=(10, 0))
+
+        create_btn(btn_ctrl, "🚫 Заблокировать выбранную (Перенести в 'Заблокированные')", "#b91c1c", "#ffffff",
+                   "#dc2626", self.move_allowed_to_blocked).pack(side="left", padx=4)
+        create_btn(btn_ctrl, "🗑 Отозвать доверие (Удалить)", "#475569", "#ffffff", "#334155",
+                   self.delete_allowed_entry).pack(side="left", padx=4)
+
+    def setup_log_tab(self):
+        container = tk.Frame(self.tab_log, bg="#111827", highlightthickness=1, highlightbackground="#1f2937", padx=10,
+                             pady=10)
+        container.pack(fill="both", expand=True, pady=10)
+
+        cols = ("time", "host", "event", "risk", "details")
+        self.tree_log = ttk.Treeview(container, columns=cols, show="headings", selectmode="browse")
+        self.tree_log.heading("time", text="ВРЕМЯ")
+        self.tree_log.heading("host", text="ИСТОЧНИК")
+        self.tree_log.heading("event", text="СОБЫТИЕ")
+        self.tree_log.heading("risk", text="СТАТУС / РИСК")
+        self.tree_log.heading("details", text="ДЕТАЛИ ИНЦИДЕНТА")
+
+        self.tree_log.column("time", width=120, anchor="center")
+        self.tree_log.column("host", width=140, anchor="center")
+        self.tree_log.column("event", width=170, anchor="center")
+        self.tree_log.column("risk", width=140, anchor="center")
+        self.tree_log.column("details", width=550)
+
+        sb = ttk.Scrollbar(container, orient="vertical", command=self.tree_log.yview)
+        self.tree_log.configure(yscrollcommand=sb.set)
+        self.tree_log.pack(side="left", fill="both", expand=True)
+        sb.pack(side="right", fill="y")
+
+    def setup_hosts_tab(self):
+        container = tk.Frame(self.tab_hosts, bg="#111827", highlightthickness=1, highlightbackground="#1f2937", padx=10,
+                             pady=10)
+        container.pack(fill="both", expand=True, pady=10)
+
+        self.tree_hosts = ttk.Treeview(container, columns=("name", "ip", "status"), show="headings")
+        self.tree_hosts.heading("name", text="СЕТЕВОЕ ИМЯ ХОСТА (HOSTNAME)")
+        self.tree_hosts.heading("ip", text="СЕТЕВОЙ СОКЕТ (IP)")
+        self.tree_hosts.heading("status", text="СТАТУС МОНИТОРИНГА")
+        self.tree_hosts.column("name", width=350)
+        self.tree_hosts.column("ip", width=250, anchor="center")
+        self.tree_hosts.column("status", width=200, anchor="center")
+        self.tree_hosts.pack(fill="both", expand=True)
+
+    def create_info_row(self, parent, title, row_idx):
+        tk.Label(parent, text=title, font=("Segoe UI", 9, "bold"), fg="#64748b", bg="#111827", width=18,
+                 anchor="w").grid(row=row_idx, column=0, sticky="w", pady=3)
+        val = tk.Label(parent, text="-", font=("Segoe UI", 9), fg="#f8fafc", bg="#111827", anchor="w")
+        val.grid(row=row_idx, column=1, sticky="w", pady=3)
+        return val
+
+    def toggle_triage_buttons(self, state):
+        s = "normal" if state else "disabled"
+        for btn in (self.btn_kill_block, self.btn_alert_only, self.btn_allow, self.btn_skip):
+            btn.config(state=s)
+
+    def copy_hash(self):
+        h = self.val_hash.cget("text")
+        if h and h != "-":
+            self.clipboard_clear()
+            self.clipboard_append(h)
+            self.update()
+            self.btn_copy.config(text="✓ Скопировано", fg="#10b981")
+            self.after(1400, lambda: self.btn_copy.config(text="📋 Копировать", fg="#94a3b8"))
+
+    def load_next_incident(self):
+        with queue_lock:
+            if not incident_queue:
+                self.current_incident = None
+                self.val_proc.config(text="-")
+                self.val_host.config(text="-")
+                self.val_path.config(text="-")
+                self.val_hash.config(text="-")
+                self.badge_status.config(text="ОЧЕРЕДЬ ЧИСТА", fg="#10b981", bg="#064e3b")
+                self.hero_card.config(highlightbackground="#1f2937")
+                self.lbl_triage_queue_counter.config(
+                    text="Все инциденты успешно проверены и распределены по категориям.", fg="#10b981")
+                self.card_queue.config(text="0", fg="#10b981")
+                self.toggle_triage_buttons(False)
+                self.update_queue_preview()
+                return
+
+            self.current_incident = incident_queue.popleft()
+            remaining = len(incident_queue)
+
+        ev = self.current_incident
+        self.val_host.config(text=ev.get("client_name", ev.get("hostname", "UNKNOWN")))
+        self.val_proc.config(text=f"{ev.get('name', 'N/A')}  (PID: {ev.get('pid', 0)})")
+        self.val_path.config(text=ev.get("path", "N/A"))
+        self.val_hash.config(text=ev.get("sha256", "N/A"))
+
+        r = ev.get("risk", "HIGH")
+        if r == "CRITICAL":
+            self.badge_status.config(text="НОВЫЙ ФАЙЛ: CRITICAL RISK", fg="#ffffff", bg="#e11d48")
+            self.hero_card.config(highlightbackground="#e11d48")
+        else:
+            self.badge_status.config(text="НОВЫЙ ФАЙЛ: НА ПРОВЕРКЕ", fg="#ffffff", bg="#d97706")
+            self.hero_card.config(highlightbackground="#38bdf8")
+
+        self.lbl_triage_queue_counter.config(
+            text=f"⚡ Требуется решение администратора | В очереди ожидает еще: {remaining} шт.", fg="#f59e0b")
+        self.card_queue.config(text=str(remaining + 1), fg="#f59e0b")
+        self.toggle_triage_buttons(True)
+        self.update_queue_preview()
+
+    def update_queue_preview(self):
+        for item in self.tree_queue.get_children():
+            self.tree_queue.delete(item)
+        with queue_lock:
+            for ev in list(incident_queue)[:8]:
+                self.tree_queue.insert("", "end", values=(
+                    ev.get("client_name", "HOST"),
+                    ev.get("name", "N/A"),
+                    ev.get("pid", 0),
+                    ev.get("risk", "HIGH"),
+                    ev.get("path", "N/A")
+                ))
+
+    def triage_kill_block(self):
+        if not self.current_incident: return
+        ev = self.current_incident
+        h = ev.get("sha256")
+        pid = ev.get("pid")
+        broadcast_command({"action": "BLOCK_HASH", "sha256": h, "mode": "kill"})
+        broadcast_command({"action": "KILL", "pid": pid})
+
+        blocked_registry[h] = {
+            "name": ev.get("name", "N/A"),
+            "mode": "kill",
+            "path": ev.get("path", "N/A"),
+            "host": ev.get("client_name", "UNKNOWN"),
+            "time": datetime.now().strftime("%H:%M:%S")
+        }
+        allowed_registry.pop(h, None)
+
+        stats["neutralized"] += 1
+        self.refresh_blocked_table()
+        self.refresh_allowed_table()
+        self.load_next_incident()
+
+    def triage_alert_only(self):
+        if not self.current_incident: return
+        ev = self.current_incident
+        h = ev.get("sha256")
+        broadcast_command({"action": "BLOCK_HASH", "sha256": h, "mode": "alert"})
+
+        blocked_registry[h] = {
+            "name": ev.get("name", "N/A"),
+            "mode": "alert",
+            "path": ev.get("path", "N/A"),
+            "host": ev.get("client_name", "UNKNOWN"),
+            "time": datetime.now().strftime("%H:%M:%S")
+        }
+        allowed_registry.pop(h, None)
+
+        self.refresh_blocked_table()
+        self.refresh_allowed_table()
+        self.load_next_incident()
+
+    def triage_allow(self):
+        if not self.current_incident: return
+        ev = self.current_incident
+        h = ev.get("sha256")
+        broadcast_command({"action": "ALLOW_HASH", "sha256": h})
+
+        allowed_registry[h] = {
+            "name": ev.get("name", "N/A"),
+            "path": ev.get("path", "N/A"),
+            "host": ev.get("client_name", "UNKNOWN"),
+            "time": datetime.now().strftime("%H:%M:%S")
+        }
+        blocked_registry.pop(h, None)
+
+        self.refresh_blocked_table()
+        self.refresh_allowed_table()
+        self.load_next_incident()
+
+    def triage_skip(self):
+        self.load_next_incident()
+
+    def refresh_blocked_table(self):
+        for item in self.tree_blocked.get_children():
+            self.tree_blocked.delete(item)
+        for h, info in blocked_registry.items():
+            mode_desc = "🔴 Полная блокировка (Kill)" if info["mode"] == "kill" else "🟡 Только уведомление (Alert)"
+            self.tree_blocked.insert("", "end", iid=h, values=(
+                info["name"],
+                mode_desc,
+                h,
+                info["path"],
+                info["host"],
+                info["time"]
+            ))
+        self.card_blocked.config(text=str(len(blocked_registry)))
+
+    def refresh_allowed_table(self):
+        for item in self.tree_allowed.get_children():
+            self.tree_allowed.delete(item)
+        for h, info in allowed_registry.items():
+            self.tree_allowed.insert("", "end", iid=h, values=(
+                info["name"],
+                h,
+                info["path"],
+                info["host"],
+                info["time"]
+            ))
+        self.card_allowed.config(text=str(len(allowed_registry)))
+
+    def toggle_blocked_mode(self):
+        selected = self.tree_blocked.selection()
+        if not selected:
+            messagebox.showinfo("Выбор", "Выберите программу в таблице заблокированных.")
+            return
+        h = selected[0]
+        if h in blocked_registry:
+            curr = blocked_registry[h]["mode"]
+            new_mode = "alert" if curr == "kill" else "kill"
+            blocked_registry[h]["mode"] = new_mode
+            broadcast_command({"action": "BLOCK_HASH", "sha256": h, "mode": new_mode})
+            self.refresh_blocked_table()
+
+    def move_blocked_to_allowed(self):
+        selected = self.tree_blocked.selection()
+        if not selected:
+            return
+        h = selected[0]
+        if h in blocked_registry:
+            info = blocked_registry.pop(h)
+            info["time"] = datetime.now().strftime("%H:%M:%S")
+            allowed_registry[h] = info
+            broadcast_command({"action": "ALLOW_HASH", "sha256": h})
+            self.refresh_blocked_table()
+            self.refresh_allowed_table()
+
+    def delete_blocked_entry(self):
+        selected = self.tree_blocked.selection()
+        if not selected: return
+        h = selected[0]
+        blocked_registry.pop(h, None)
+        self.refresh_blocked_table()
+
+    def move_allowed_to_blocked(self):
+        selected = self.tree_allowed.selection()
+        if not selected:
+            messagebox.showinfo("Выбор", "Выберите программу в таблице разрешенных.")
+            return
+        h = selected[0]
+        if h in allowed_registry:
+            info = allowed_registry.pop(h)
+            info["mode"] = "kill"
+            info["time"] = datetime.now().strftime("%H:%M:%S")
+            blocked_registry[h] = info
+            broadcast_command({"action": "BLOCK_HASH", "sha256": h, "mode": "kill"})
+            self.refresh_blocked_table()
+            self.refresh_allowed_table()
+
+    def delete_allowed_entry(self):
+        selected = self.tree_allowed.selection()
+        if not selected: return
+        h = selected[0]
+        allowed_registry.pop(h, None)
+        self.refresh_allowed_table()
+
+    def poll_gui_events(self):
+        while not gui_event_queue.empty():
+            item = gui_event_queue.get()
+            t = item.get("type")
+            if t == "NEW_INCIDENT":
+                if not self.current_incident:
+                    self.load_next_incident()
+                else:
+                    with queue_lock:
+                        rem = len(incident_queue)
+                    self.lbl_triage_queue_counter.config(
+                        text=f"⚡ Требуется решение администратора | В очереди ожидает еще: {rem} шт.", fg="#f59e0b")
+                    self.card_queue.config(text=str(rem + 1), fg="#f59e0b")
+                    self.update_queue_preview()
+            elif t == "UPDATE_HOSTS":
+                self.update_hosts_table()
+            elif t == "LOG_ENTRY":
+                self.add_log_row(item.get("data"))
+
+        self.after(100, self.poll_gui_events)
+
+    def update_hosts_table(self):
+        for item in self.tree_hosts.get_children():
+            self.tree_hosts.delete(item)
+        with endpoints_lock:
+            count = len(connected_endpoints)
+            self.card_hosts.config(text=str(count))
+            for sock, name in connected_endpoints.items():
+                try:
+                    peer = sock.getpeername()[0]
+                except Exception:
+                    peer = "127.0.0.1"
+                self.tree_hosts.insert("", "end", values=(name, peer, "ПОД ЗАЩИТОЙ"))
+
+    def add_log_row(self, ev):
+        t_str = datetime.now().strftime("%H:%M:%S")
+        host = ev.get("client_name", ev.get("hostname", ev.get("attacker_ip", "LOCAL")))
+        e_type = ev.get("event_type", "INFO")
+        risk = ev.get("risk", "INFO")
+        det = ev.get("name", ev.get("frequency", ev.get("sha256", "N/A")[:16]))
+        self.tree_log.insert("", 0, values=(t_str, host, e_type, risk, det))
+
+
+if __name__ == "__main__":
+    app = SOCDashboard()
+    app.mainloop()

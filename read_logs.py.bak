@@ -1,0 +1,62 @@
+import os
+import json
+import hashlib
+from cryptography.hazmat.primitives.ciphers.aead import AESGCM
+from cryptography.exceptions import InvalidTag
+from agent import dpapi_decrypt, DPAPI_KEY_FILE, LOG_FILE
+
+def verify_and_read_logs():
+    if not os.path.exists(DPAPI_KEY_FILE):
+        print("[-] Ключ DPAPI еще не создан. Сначала запустите agent.py!")
+        return
+
+    if not os.path.exists(LOG_FILE):
+        print("\n[i] Журнал еще ПУСТ, так как система не зафиксировала ни одной тревоги.")
+        print("    1. Запустите agent.py и monitor.exe")
+        print("    2. Запустите любую программу (например charmap), чтобы появилась тревога.")
+        print("    3. После этого снова запустите read_logs.py!\n")
+        return
+
+    with open(DPAPI_KEY_FILE, "rb") as f:
+        master_key = dpapi_decrypt(f.read())
+
+    aesgcm = AESGCM(master_key)
+    print(f"[*] Криминалистическая верификация цепочки блоков (Hash Chain): {LOG_FILE}\n")
+    print(f"{'ВРЕМЯ':<20} | {'ИСТОЧНИК':<18} | {'СОБЫТИЕ':<22} | {'ЦЕЛОСТНОСТЬ':<18} | {'ДЕТАЛИ'}")
+    print("-" * 120)
+
+    expected_prev_hash = "GENESIS_ROOT_HASH_0000000000000000000000000000000000000000000"
+
+    with open(LOG_FILE, "rb") as f:
+        idx = 1
+        while True:
+            nonce_len_b = f.read(1)
+            if not nonce_len_b:
+                break
+            nonce = f.read(int.from_bytes(nonce_len_b, 'big'))
+            enc_payload = f.read(int.from_bytes(f.read(4), 'big'))
+
+            try:
+                decrypted = aesgcm.decrypt(nonce, enc_payload, None)
+                event = json.loads(decrypted.decode('utf-8'))
+
+                chain_status = "\033[92mVALID (CHAIN OK)\033[0m" if event.get("prev_hash") == expected_prev_hash else "\033[91mBROKEN CHAIN!\033[0m"
+                expected_prev_hash = hashlib.sha256(enc_payload).hexdigest()
+
+                time_str = event.get("timestamp", "N/A")
+                host_str = event.get("hostname", event.get("attacker_ip", "LOCAL"))
+                ev_type = event.get("event_type", "N/A")
+                details = f"[{event.get('risk', 'INFO')}] "
+
+                if ev_type == "PROCESS_ANOMALY":
+                    details += f"PID: {event.get('pid')} | {event.get('name')} | SHA-256: {event.get('sha256')[:14]}..."
+                elif ev_type == "NETWORK_SCAN_DETECTED":
+                    details += f"IP: {event.get('attacker_ip')} | {event.get('frequency')}"
+
+                print(f"{time_str:<20} | {host_str:<18} | {ev_type:<22} | {chain_status:<26} | {details}")
+            except InvalidTag:
+                print(f"[!] ЗАПИСЬ #{idx}: \033[91mПОДДЕЛКА! (INVALID TAG - БАЙТЫ ИЗМЕНЕНЫ ЗЛОУМЫШЛЕННИКОМ)\033[0m")
+            idx += 1
+
+if __name__ == "__main__":
+    verify_and_read_logs()

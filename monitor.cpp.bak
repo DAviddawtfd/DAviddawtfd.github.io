@@ -1,0 +1,335 @@
+#define _WINSOCK_DEPRECATED_NO_WARNINGS
+#define WIN32_LEAN_AND_MEAN
+
+#include <windows.h>
+#include <tlhelp32.h>
+#include <wincrypt.h>
+#include <winsock2.h>
+#include <ws2tcpip.h>
+
+#include <iostream>
+#include <string>
+#include <vector>
+#include <set>
+#include <map>
+#include <sstream>
+#include <iomanip>
+#include <fstream>
+#include <algorithm>
+#include <thread>
+#include <mutex>
+
+#pragma comment(lib, "ws2_32.lib")
+#pragma comment(lib, "crypt32.lib")
+
+#define DEFAULT_SERVER_IP "127.0.0.1"
+#define SERVER_PORT 5555
+
+std::set<std::string> g_whitelist;
+std::map<std::string, std::string> g_blacklist; 
+std::mutex g_policyMutex;
+
+SOCKET g_clientSocket = INVALID_SOCKET;
+std::string g_hostname = "UNKNOWN_ENDPOINT";
+std::string g_serverIp = DEFAULT_SERVER_IP;
+
+std::string WideToUTF8(const std::wstring& wstr) {
+    if (wstr.empty()) return "";
+    int sizeNeeded = WideCharToMultiByte(CP_UTF8, 0, &wstr[0], (int)wstr.size(), NULL, 0, NULL, NULL);
+    std::string strTo(sizeNeeded, 0);
+    WideCharToMultiByte(CP_UTF8, 0, &wstr[0], (int)wstr.size(), &strTo[0], sizeNeeded, NULL, NULL);
+    return strTo;
+}
+
+std::string GetLocalHostName() {
+    wchar_t buffer[MAX_COMPUTERNAME_LENGTH + 1];
+    DWORD size = sizeof(buffer) / sizeof(buffer[0]);
+    if (GetComputerNameW(buffer, &size)) {
+        return WideToUTF8(buffer);
+    }
+    return "HOST_ENDPOINT";
+}
+
+std::string CalculateSHA256(const std::wstring& filePath) {
+    HANDLE hFile = CreateFileW(filePath.c_str(), GENERIC_READ, 
+                               FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, 
+                               NULL, OPEN_EXISTING, FILE_FLAG_SEQUENTIAL_SCAN, NULL);
+    if (hFile == INVALID_HANDLE_VALUE) return "";
+
+    HCRYPTPROV hProv = 0;
+    HCRYPTHASH hHash = 0;
+    std::string hashString = "";
+
+    if (CryptAcquireContext(&hProv, NULL, NULL, PROV_RSA_AES, CRYPT_VERIFYCONTEXT)) {
+        if (CryptCreateHash(hProv, CALG_SHA_256, 0, 0, &hHash)) {
+            BYTE buffer[4096];
+            DWORD bytesRead = 0;
+            while (ReadFile(hFile, buffer, sizeof(buffer), &bytesRead, NULL) && bytesRead > 0) {
+                CryptHashData(hHash, buffer, bytesRead, 0);
+            }
+            BYTE rgbHash[32];
+            DWORD cbHash = 32;
+            if (CryptGetHashParam(hHash, HP_HASHVAL, rgbHash, &cbHash, 0)) {
+                std::ostringstream oss;
+                for (DWORD i = 0; i < cbHash; i++) {
+                    oss << std::hex << std::setw(2) << std::setfill('0') << (int)rgbHash[i];
+                }
+                hashString = oss.str();
+            }
+            CryptDestroyHash(hHash);
+        }
+        CryptReleaseContext(hProv, 0);
+    }
+    CloseHandle(hFile);
+    return hashString;
+}
+
+std::string EvaluateRiskLevel(const std::wstring& path) {
+    std::wstring lowerPath = path;
+    std::transform(lowerPath.begin(), lowerPath.end(), lowerPath.begin(), ::tolower);
+    if (lowerPath.find(L"\\temp\\") != std::wstring::npos ||
+        lowerPath.find(L"\\appdata\\") != std::wstring::npos ||
+        lowerPath.find(L"\\downloads\\") != std::wstring::npos) {
+        return "CRITICAL";
+    }
+    return "HIGH";
+}
+
+void TerminateProcessByID(DWORD pid) {
+    HANDLE hProc = OpenProcess(PROCESS_TERMINATE, FALSE, pid);
+    if (hProc != NULL) {
+        TerminateProcess(hProc, 1);
+        CloseHandle(hProc);
+        std::cout << "\n\033[93m[ДИРЕКТИВА АДМИНИСТРАТОРА]\033[0m Процесс PID " << pid << " принудительно ЗАКРЫТ!\n";
+    }
+}
+
+void CommandReceiverThread() {
+    char buffer[2048];
+    std::string accumulator = "";
+    while (true) {
+        if (g_clientSocket == INVALID_SOCKET) {
+            Sleep(1000);
+            continue;
+        }
+        int bytesReceived = recv(g_clientSocket, buffer, sizeof(buffer) - 1, 0);
+        if (bytesReceived > 0) {
+            buffer[bytesReceived] = '\0';
+            accumulator += buffer;
+            while (accumulator.find('\n') != std::string::npos) {
+                size_t pos = accumulator.find('\n');
+                std::string line = accumulator.substr(0, pos);
+                accumulator.erase(0, pos + 1);
+
+                if (line.find("\"action\": \"KILL\"") != std::string::npos) {
+                    size_t pidPos = line.find("\"pid\":");
+                    if (pidPos != std::string::npos) {
+                        DWORD pid = std::stol(line.substr(pidPos + 6));
+                        TerminateProcessByID(pid);
+                    }
+                } else if (line.find("\"action\": \"BLOCK_HASH\"") != std::string::npos) {
+                    size_t hPos = line.find("\"sha256\": \"");
+                    size_t mPos = line.find("\"mode\": \"");
+                    if (hPos != std::string::npos && mPos != std::string::npos) {
+                        std::string h = line.substr(hPos + 11, 64);
+                        std::string mode = line.substr(mPos + 9, 4);
+                        if (mode.find("kill") != std::string::npos) mode = "kill";
+                        else mode = "alert";
+
+                        std::lock_guard<std::mutex> lock(g_policyMutex);
+                        g_whitelist.erase(h);
+                        g_blacklist[h] = mode;
+                        
+                        std::cout << "\n\033[91m[ПОЛИТИКА БЕЗОПАСНОСТИ]\033[0m Хэш " << h.substr(0, 16) 
+                                  << "... Заблокирован! Режим: [" << (mode == "kill" ? "АВТО-ЗАКРЫТИЕ" : "ТОЛЬКО УВЕДОМЛЕНИЕ") << "]\n";
+                    }
+                } else if (line.find("\"action\": \"ALLOW_HASH\"") != std::string::npos) {
+                    size_t hPos = line.find("\"sha256\": \"");
+                    if (hPos != std::string::npos) {
+                        std::string h = line.substr(hPos + 11, 64);
+                        std::lock_guard<std::mutex> lock(g_policyMutex);
+                        g_blacklist.erase(h);
+                        g_whitelist.insert(h);
+                        std::cout << "\n\033[92m[ПОЛИТИКА БЕЗОПАСНОСТИ]\033[0m Хэш " << h.substr(0, 16) << "... Добавлен в белый список!\n";
+                    }
+                }
+            }
+        } else {
+            Sleep(1000);
+        }
+    }
+}
+
+void LoadWhitelistFile(const std::string& filename) {
+    std::ifstream file(filename);
+    if (!file.is_open()) return;
+    std::string line;
+    std::lock_guard<std::mutex> lock(g_policyMutex);
+    while (std::getline(file, line)) {
+        size_t firstQuote = line.find("\"");
+        if (firstQuote != std::string::npos) {
+            size_t secondQuote = line.find("\"", firstQuote + 1);
+            if (secondQuote != std::string::npos) {
+                std::string token = line.substr(firstQuote + 1, secondQuote - firstQuote - 1);
+                if (token.length() == 64) g_whitelist.insert(token);
+            }
+        }
+    }
+}
+
+void SendAlert(DWORD pid, unsigned __int64 startTime, const std::wstring& procName, const std::string& hash, const std::wstring& path, const std::string& risk) {
+    std::string narrowName = WideToUTF8(procName);
+    std::string narrowPath = WideToUTF8(path);
+    for (char &c : narrowPath) if (c == '\\') c = '/';
+
+    std::ostringstream json;
+    json << "{"
+         << "\"event_type\": \"PROCESS_ANOMALY\","
+         << "\"hostname\": \"" << g_hostname << "\","
+         << "\"pid\": " << pid << ","
+         << "\"start_time\": " << startTime << ","
+         << "\"name\": \"" << narrowName << "\","
+         << "\"path\": \"" << narrowPath << "\","
+         << "\"sha256\": \"" << hash << "\","
+         << "\"risk\": \"" << risk << "\""
+         << "}\n";
+
+    std::string msg = json.str();
+    send(g_clientSocket, msg.c_str(), static_cast<int>(msg.length()), 0);
+}
+
+int main(int argc, char* argv[]) {
+    SetConsoleOutputCP(CP_UTF8);
+    g_hostname = GetLocalHostName();
+
+    if (argc > 1) {
+        g_serverIp = argv[1];
+    }
+
+    std::cout << "====================================================\n";
+    std::cout << "  [HIDS/EDR ENDPOINT AGENT] Хост: " << g_hostname << "\n";
+    std::cout << "  Сервер управления: " << g_serverIp << ":" << SERVER_PORT << "\n";
+    std::cout << "====================================================\n";
+
+    WSADATA wsaData;
+    if (WSAStartup(MAKEWORD(2, 2), &wsaData) != 0) return 1;
+
+    g_clientSocket = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+    sockaddr_in serverAddr;
+    serverAddr.sin_family = AF_INET;
+    serverAddr.sin_port = htons(SERVER_PORT);
+    serverAddr.sin_addr.s_addr = inet_addr(g_serverIp.c_str());
+
+    std::cout << "[*] Подключение к центральному серверу безопасности...\n";
+    while (connect(g_clientSocket, (sockaddr*)&serverAddr, sizeof(serverAddr)) == SOCKET_ERROR) {
+        Sleep(2000);
+    }
+    std::cout << "[+] Защищенный канал связи с сервером установлен!\n";
+
+    LoadWhitelistFile("whitelist.json");
+    std::cout << "[+] Загружено доверенных эталонных хэшей: " << g_whitelist.size() << "\n";
+
+    std::thread receiver(CommandReceiverThread);
+    receiver.detach();
+
+    std::set<std::pair<DWORD, unsigned __int64>> inspectedProcesses;
+    bool isFirstScan = true;
+
+    std::cout << "[*] Снятие базового снимка текущих процессов системы...\n";
+
+    while (true) {
+        HANDLE hSnapshot = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+        if (hSnapshot != INVALID_HANDLE_VALUE) {
+            PROCESSENTRY32W pe32;
+            pe32.dwSize = sizeof(PROCESSENTRY32W);
+
+            if (Process32FirstW(hSnapshot, &pe32)) {
+                do {
+                    DWORD pid = pe32.th32ProcessID;
+                    if (pid <= 4) continue;
+
+                    HANDLE hProcess = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_TERMINATE, FALSE, pid);
+                    if (hProcess != NULL) {
+                        FILETIME ftCreation, ftExit, ftKernel, ftUser;
+                        unsigned __int64 startTime = 0;
+                        if (GetProcessTimes(hProcess, &ftCreation, &ftExit, &ftKernel, &ftUser)) {
+                            ULARGE_INTEGER uli;
+                            uli.LowPart = ftCreation.dwLowDateTime;
+                            uli.HighPart = ftCreation.dwHighDateTime;
+                            startTime = uli.QuadPart;
+                        }
+
+                        std::pair<DWORD, unsigned __int64> procIdPair = {pid, startTime};
+                        if (inspectedProcesses.count(procIdPair) == 0) {
+                            wchar_t fullPath[MAX_PATH];
+                            DWORD pathSize = MAX_PATH;
+
+                            if (QueryFullProcessImageNameW(hProcess, 0, fullPath, &pathSize)) {
+                                std::string sha256 = CalculateSHA256(fullPath);
+                                if (!sha256.empty()) {
+                                    inspectedProcesses.insert(procIdPair);
+
+                                    if (isFirstScan) {
+                                        CloseHandle(hProcess);
+                                        continue; 
+                                    }
+
+                                    bool isAllowed = false;
+                                    std::string blockPolicy = "";
+                                    {
+                                        std::lock_guard<std::mutex> lock(g_policyMutex);
+                                        if (g_whitelist.find(sha256) != g_whitelist.end()) {
+                                            isAllowed = true;
+                                        } else if (g_blacklist.find(sha256) != g_blacklist.end()) {
+                                            blockPolicy = g_blacklist[sha256];
+                                        }
+                                    }
+
+                                    if (!isAllowed) {
+                                        if (blockPolicy == "kill") {
+                                            std::cout << "\n\033[91m[АВТО-БЛОКИРОВКА (KILL)]\033[0m Процесс: " 
+                                                      << WideToUTF8(pe32.szExeFile) << " (PID: " << pid << ")\n"
+                                                      << "    Хэш SHA-256: " << sha256 << "\n"
+                                                      << "    Путь: " << WideToUTF8(fullPath) << "\n";
+                                            TerminateProcess(hProcess, 1);
+                                            SendAlert(pid, startTime, pe32.szExeFile, sha256, fullPath, "BLOCKED_TERMINATED");
+                                        }
+                                        else if (blockPolicy == "alert") {
+                                            std::cout << "\n\033[93m[НАДЗОР (ALERT ONLY)]\033[0m Запущен: " 
+                                                      << WideToUTF8(pe32.szExeFile) << " (PID: " << pid << ")\n"
+                                                      << "    Хэш SHA-256: " << sha256 << "\n"
+                                                      << "    Путь: " << WideToUTF8(fullPath) << "\n";
+                                            SendAlert(pid, startTime, pe32.szExeFile, sha256, fullPath, "BLOCKED_ALERT_ONLY");
+                                        }
+                                        else {
+                                            std::string risk = EvaluateRiskLevel(fullPath);
+                                            std::cout << "\n[" << risk << "] Несанкционированный процесс: " 
+                                                      << WideToUTF8(pe32.szExeFile) << " (PID: " << pid << ")\n"
+                                                      << "    Хэш SHA-256: " << sha256 << "\n"
+                                                      << "    Путь: " << WideToUTF8(fullPath) << "\n";
+                                            SendAlert(pid, startTime, pe32.szExeFile, sha256, fullPath, risk);
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        CloseHandle(hProcess);
+                    }
+                } while (Process32NextW(hSnapshot, &pe32));
+            }
+            CloseHandle(hSnapshot);
+        }
+
+        if (isFirstScan) {
+            isFirstScan = false;
+            std::cout << "[+] Фоновые процессы зафиксированы (" << inspectedProcesses.size() << " шт).\n";
+            std::cout << "[+] СИСТЕМА НА БОЕВОМ ДЕЖУРСТВЕ. Ожидание запуска новых программ...\n\n";
+        }
+
+        Sleep(2500);
+    }
+
+    closesocket(g_clientSocket);
+    WSACleanup();
+    return 0;
+}

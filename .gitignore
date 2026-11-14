@@ -1,0 +1,20 @@
+# Секреты
+admin_password.hash
+hids_secret.key
+secret.key.dpapi
+
+# Журналы и состояние
+secure_events.log.enc
+secure_events_*.log.enc
+hids_server.log
+policy_registry.json
+blacklist.json
+*.tmp
+*.bak
+
+# Сборка и окружение
+monitor_new.exe
+__pycache__/
+*.pyc
+.venv/
+.idea/
